@@ -264,6 +264,20 @@ to move back.
   `TerminalLocaleEnvironment`, which sets `LANG` first so that code never
   runs.
 
+- `0022-read-cells.patch` — adds `ghostty_surface_read_cells`: the
+  viewport's cells as the renderer drew them last, for a host that draws the
+  text itself (as vectors, say). Each cell carries its codepoints, width,
+  final colors (palette, bold, inverse, faint, selection and search are
+  resolved), underline and flags; each row says whether it reads differently
+  from the last call; the frame carries the cursor and the metrics to place
+  them by. `src/renderer/HostCells.zig` copies what `rebuildRow` resolves
+  anyway. A second `terminal.RenderState` would not do: `beginUpdate` clears
+  the terminal's dirty flags, and the renderer relies on being their only
+  consumer. So it takes the renderer's word, never the terminal's lock, and
+  holds still when the picture does (synchronized output, 0015's prompt
+  redraw). Nothing is recorded until a host first calls it. Not in the cells:
+  images, ligatures, and `minimum-contrast`, which the shader applies.
+
 Dropped once upstream carried them: `0014-free-text-signature.patch`
 (`ghostty_surface_free_text` taking the surface, upstream `4803d58b`). A
 patch that only "already applies" is a liability — the day its context
