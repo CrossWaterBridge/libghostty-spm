@@ -1,8 +1,8 @@
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 036129394..d58424d04 100644
+index c29a598b7..01a0d58b9 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
-@@ -510,6 +510,72 @@ typedef struct {
+@@ -494,6 +494,78 @@ typedef struct {
    bool bottom_right_clipped;
  } ghostty_selection_viewport_s;
  
@@ -18,6 +18,10 @@ index 036129394..d58424d04 100644
 +#define GHOSTTY_CELL_SELECTED (1 << 4)
 +#define GHOSTTY_CELL_HIGHLIGHTED (1 << 5)  // a search match
 +#define GHOSTTY_CELL_PREEDIT (1 << 6)  // text being composed
++#define GHOSTTY_CELL_TAKEN (1 << 7)  // the picture is without the text, which
++                                     // is the host's to draw
++#define GHOSTTY_CELL_COVERED (1 << 8)  // under an image drawn over the text,
++                                       // where a host cannot draw
 +
 +typedef struct {
 +  // 0 when there is no text to draw: a blank, a spacer, invisible text or a
@@ -68,14 +72,16 @@ index 036129394..d58424d04 100644
 +  uint8_t cursor_width;  // cells
 +  uint8_t cursor_style;  // 0 none drawn (hidden, out of view, blinked off),
 +                         // 1 block, 2 hollow block, 3 bar, 4 underline, 5 lock
-+  uint16_t _reserved;
++  bool lines_taken;  // the picture is without the lines under, over and
++                     // through text, which are the host's to draw
++  uint8_t _reserved;
 +  float font_points;  // ghostty_surface_quicklook_font has the font itself
 +} ghostty_cells_s;
 +
  typedef struct {
    const char* key;
    const char* value;
-@@ -1296,6 +1362,11 @@ GHOSTTY_API bool ghostty_surface_has_selection(ghostty_surface_t);
+@@ -1270,6 +1342,31 @@ GHOSTTY_API bool ghostty_surface_has_selection(ghostty_surface_t);
  GHOSTTY_API bool ghostty_surface_read_selection(ghostty_surface_t, ghostty_text_s*);
  GHOSTTY_API bool ghostty_surface_selection_viewport(ghostty_surface_t,
                                                     ghostty_selection_viewport_s*);
@@ -84,14 +90,34 @@ index 036129394..d58424d04 100644
 +// the reading. Call it from one thread; it never takes the terminal's lock.
 +GHOSTTY_API bool ghostty_surface_read_cells(ghostty_surface_t,
 +                                            ghostty_cells_s*);
++
++// Codepoints from the first to the last, both of them too.
++typedef struct {
++  uint32_t first;
++  uint32_t last;
++} ghostty_codepoint_range_s;
++
++// Leaves text to a host that draws it over the picture, as sharp as it likes.
++// While there are ranges, a cell whose codepoints are all in them is drawn
++// without its text and marked GHOSTTY_CELL_TAKEN, and every cell without the
++// lines under, over and through its text (`lines_taken`), but for the cells
++// that are GHOSTTY_CELL_COVERED, which are left whole. Backgrounds, images, the
++// cursor and every other cell's text stay in the picture. Name only what can be
++// drawn at once: a cell with anything else keeps its text until it is named.
++// The ranges are in order, apart, and copied. A count of 0, which is how a
++// surface starts, gives everything back, as does the end of the reading. It has
++// no effect while no cells are read, and is called from the thread they are.
++GHOSTTY_API void ghostty_surface_take_text(ghostty_surface_t,
++                                           const ghostty_codepoint_range_s*,
++                                           uintptr_t);
  GHOSTTY_API bool ghostty_surface_read_text(ghostty_surface_t,
                                                ghostty_selection_s,
                                                ghostty_text_s*);
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 496ff2c6d..f814849ca 100644
+index 5bd0c9060..ef51d913b 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
-@@ -2083,6 +2083,31 @@ pub const CAPI = struct {
+@@ -2083,6 +2083,47 @@ pub const CAPI = struct {
          return true;
      }
  
@@ -105,7 +131,7 @@ index 496ff2c6d..f814849ca 100644
 +    ) bool {
 +        const render = &surface.core_surface.renderer;
 +        const result = result_ orelse {
-+            render.host_cells.stop(render.alloc);
++            if (render.host_cells.stop(render.alloc)) surface.refresh();
 +            return false;
 +        };
 +        const available = render.host_cells.read(render.alloc, result) catch |err| {
@@ -118,6 +144,22 @@ index 496ff2c6d..f814849ca 100644
 +        }
 +        result.font_points = surface.core_surface.font_size.points;
 +        return true;
++    }
++
++    /// libghostty-spm: leave the text of these codepoints, and every line
++    /// under, over and through text, to the host that reads the cells.
++    export fn ghostty_surface_take_text(
++        surface: *Surface,
++        ranges: ?[*]const renderer.HostCells.Range,
++        count: usize,
++    ) void {
++        const render = &surface.core_surface.renderer;
++        const all: []const renderer.HostCells.Range = if (ranges) |v| v[0..count] else &.{};
++        render.host_cells.take(render.alloc, all) catch |err| {
++            log.warn("error taking text err={}", .{err});
++            return;
++        };
++        surface.refresh();
 +    }
 +
      /// Read some arbitrary text from the surface.
@@ -139,10 +181,10 @@ index b5ba2c3ef..e5dd75fc0 100644
  /// can use the same enum for all renderers.
 diff --git a/src/renderer/HostCells.zig b/src/renderer/HostCells.zig
 new file mode 100644
-index 000000000..6a224b185
+index 000000000..effe56d91
 --- /dev/null
 +++ b/src/renderer/HostCells.zig
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,607 @@
 +//! libghostty-spm: the cells of the frame the renderer built last, for a host
 +//! that draws the text itself (`ghostty_surface_read_cells`).
 +//!
@@ -155,11 +197,17 @@ index 000000000..6a224b185
 +//!
 +//! Until a host first reads, the renderer pays one lock a frame and one
 +//! branch a row.
++//!
++//! A host can also take text from the renderer (`ghostty_surface_take_text`),
++//! which then leaves it out of the picture. The host names the codepoints it
++//! can draw and each cell says whether its text was left out, so a cell is
++//! always drawn by exactly one of the two, whatever frame the host reads.
 +const HostCells = @This();
 +
 +const std = @import("std");
 +const Allocator = std.mem.Allocator;
 +const global = @import("../global.zig");
++const imagepkg = @import("image.zig");
 +const font = @import("../font/main.zig");
 +const renderer = @import("../renderer.zig");
 +const terminal = @import("../terminal/main.zig");
@@ -189,6 +237,28 @@ index 000000000..6a224b185
 +    pub const selected = 1 << 4;
 +    pub const highlighted = 1 << 5;
 +    pub const preedit = 1 << 6;
++    pub const taken = 1 << 7;
++    pub const covered = 1 << 8;
++};
++
++/// The parts of a cell the host draws, which are to be left out.
++pub const Taken = struct {
++    text: bool = false,
++    lines: bool = false,
++};
++
++/// The cells an image lies on, up to `right` and `bottom`.
++const Cover = struct {
++    left: i64,
++    top: i64,
++    right: i64,
++    bottom: i64,
++};
++
++/// ghostty_codepoint_range_s
++pub const Range = extern struct {
++    first: u32,
++    last: u32,
 +};
 +
 +/// ghostty_cell_row_s
@@ -228,7 +298,8 @@ index 000000000..6a224b185
 +    cursor_y: u16 = 0,
 +    cursor_width: u8 = 0,
 +    cursor_style: u8 = 0,
-+    _reserved: u16 = 0,
++    lines_taken: bool = false,
++    _reserved: u8 = 0,
 +};
 +
 +/// Guards everything below. The renderer holds it while it rebuilds, the
@@ -251,6 +322,17 @@ index 000000000..6a224b185
 +touched: []bool = &.{},
 +extras: []std.ArrayList(u32) = &.{},
 +
++/// The codepoints whose text the host draws, in order. While there are any,
++/// it draws the lines under, over and through text too.
++taken: []Range = &.{},
++
++/// Whether the picture still lacks text the host no longer draws, so every
++/// row must be rebuilt though no host may be reading.
++owed: std.atomic.Value(bool) = .init(false),
++
++/// Where images are drawn over the text, which no host can draw under.
++covers: std.ArrayList(Cover) = .empty,
++
 +/// What the host reads. Only `read` writes it.
 +host_generation: u64 = 0,
 +host_frame: Frame = .{},
@@ -260,6 +342,8 @@ index 000000000..6a224b185
 +
 +pub fn deinit(self: *HostCells, alloc: Allocator) void {
 +    self.free(alloc);
++    alloc.free(self.taken);
++    self.covers.deinit(alloc);
 +    self.* = undefined;
 +}
 +
@@ -296,6 +380,8 @@ index 000000000..6a224b185
 +    padding: renderer.Padding,
 +    colors: *const terminal.RenderState.Colors,
 +    background_opacity: f64,
++    /// The images drawn over the text.
++    images: []const imagepkg.Placement,
 +) bool {
 +    self.mutex.lockUncancelable(global.io());
 +    if (!self.enabled) {
@@ -327,7 +413,9 @@ index 000000000..6a224b185
 +        .padding_top_px = padding.top,
 +        .background = .{ bg.r, bg.g, bg.b, @intFromFloat(@round(background_opacity * 255.0)) },
 +        .foreground = .{ fg.r, fg.g, fg.b, 255 },
++        .lines_taken = self.taken.len > 0,
 +    };
++    self.cover(alloc, images) catch self.covers.clearRetainingCapacity();
 +    self.recording = true;
 +    return true;
 +}
@@ -353,6 +441,65 @@ index 000000000..6a224b185
 +    self.stale = true;
 +}
 +
++/// Note where `images` lie. A cell can be one of theirs, or no longer, with
++/// nothing written to its row, so when they change every row is rebuilt.
++fn cover(self: *HostCells, alloc: Allocator, images: []const imagepkg.Placement) Allocator.Error!void {
++    if (images.len == 0 and self.covers.items.len == 0) return;
++    const width: i64 = self.frame.cell_width_px;
++    const height: i64 = self.frame.cell_height_px;
++    var same = images.len == self.covers.items.len;
++    try self.covers.resize(alloc, images.len);
++    for (images, self.covers.items) |image, *was| {
++        const now: Cover = .{
++            .left = image.x,
++            .top = image.y,
++            .right = image.x + @divFloor(@as(i64, image.cell_offset_x) + image.width + width - 1, width),
++            .bottom = image.y + @divFloor(@as(i64, image.cell_offset_y) + image.height + height - 1, height),
++        };
++        if (same and !std.meta.eql(was.*, now)) same = false;
++        was.* = now;
++    }
++    if (!same) self.stale = true;
++}
++
++fn isCovered(self: *const HostCells, x: usize, y: usize) bool {
++    for (self.covers.items) |area| {
++        if (x >= area.left and x < area.right and y >= area.top and y < area.bottom) return true;
++    }
++    return false;
++}
++
++/// Whether every row must be rebuilt to give back the text a host had taken.
++/// Asking settles it.
++pub fn givesBack(self: *HostCells) bool {
++    return self.owed.load(.monotonic) and self.owed.swap(false, .monotonic);
++}
++
++/// Whether text of these codepoints is left out.
++fn takes(self: *const HostCells, first: u21, extra: []const u21) bool {
++    if (self.taken.len == 0 or first == 0) return false;
++    if (!contains(self.taken, first)) return false;
++    for (extra) |cp| if (!contains(self.taken, cp)) return false;
++    return true;
++}
++
++fn contains(ranges: []const Range, cp: u32) bool {
++    // Nearly all text is in the first one.
++    if (cp <= ranges[0].last) return cp >= ranges[0].first;
++    var low: usize = 1;
++    var high: usize = ranges.len;
++    while (low < high) {
++        const middle = low + (high - low) / 2;
++        const range = ranges[middle];
++        if (cp < range.first) {
++            high = middle;
++        } else if (cp > range.last) {
++            low = middle + 1;
++        } else return true;
++    }
++    return false;
++}
++
 +/// The frame is recorded. `cursor_text` is what the renderer draws the text
 +/// under a block cursor in.
 +pub fn end(self: *HostCells, cursor_text: [4]u8) void {
@@ -374,11 +521,13 @@ index 000000000..6a224b185
 +    @memset(cells, blank);
 +    self.touched[y] = true;
 +    self.extras[y].clearRetainingCapacity();
-+    return .{ .alloc = alloc, .cells = cells, .extras = &self.extras[y] };
++    return .{ .host = self, .alloc = alloc, .y = y, .cells = cells, .extras = &self.extras[y] };
 +}
 +
 +pub const RowWriter = struct {
++    host: *const HostCells,
 +    alloc: Allocator,
++    y: usize,
 +    cells: []Cell,
 +    extras: *std.ArrayList(u32),
 +
@@ -397,8 +546,8 @@ index 000000000..6a224b185
 +        bg: [4]u8,
 +        selected: bool,
 +        highlighted: bool,
-+    ) void {
-+        if (x >= self.cells.len) return;
++    ) Taken {
++        if (x >= self.cells.len) return .{};
 +        const hidden = style.flags.invisible;
 +        const cp: u21 = raw.codepoint();
 +        const text = !hidden and cp != image_placeholder;
@@ -421,6 +570,13 @@ index 000000000..6a224b185
 +            for (extra) |v| self.extras.appendAssumeCapacity(v);
 +            break :count @intCast(extra.len);
 +        };
++        // A grapheme the host is not told in full stays the renderer's.
++        const covered = self.host.isCovered(x, self.y);
++        if (covered) flags |= Cell.covered;
++        const taken = text and !covered and
++            (if (raw.hasGrapheme()) count == grapheme.len else true) and
++            self.host.takes(cp, extra);
++        if (taken) flags |= Cell.taken;
 +
 +        self.cells[x] = .{
 +            .codepoint = if (text) cp else 0,
@@ -433,14 +589,18 @@ index 000000000..6a224b185
 +            .underline = if (hidden) 0 else @backingInt(underline),
 +            .flags = flags,
 +        };
++        return .{ .text = taken, .lines = self.host.taken.len > 0 and !covered };
 +    }
 +};
 +
 +/// Record a codepoint of the text being composed, which the renderer draws
-+/// over the row at the cursor after it rebuilt that row.
-+pub fn preedit(self: *HostCells, x: usize, y: usize, codepoint: u21, wide: bool, fg: RGB) void {
++/// over the row at the cursor after it rebuilt that row. True when the host
++/// draws it, with its underline.
++pub fn preedit(self: *HostCells, x: usize, y: usize, codepoint: u21, wide: bool, fg: RGB) bool {
 +    const columns: usize = self.frame.columns;
-+    if (!self.recording or y >= self.touched.len or x >= columns) return;
++    if (!self.recording or y >= self.touched.len or x >= columns) return false;
++    const covered = self.isCovered(x, y);
++    const taken = !covered and self.takes(codepoint, &.{});
 +    const cells = self.cells[y * columns ..][0..columns];
 +    const cell: Cell = .{
 +        .codepoint = codepoint,
@@ -451,7 +611,9 @@ index 000000000..6a224b185
 +        .bg = .{ self.frame.background[0], self.frame.background[1], self.frame.background[2], 0 },
 +        .underline_color = .{ fg.r, fg.g, fg.b },
 +        .underline = @backingInt(terminal.Attribute.Underline.single),
-+        .flags = Cell.preedit,
++        .flags = Cell.preedit |
++            @as(u16, if (taken) Cell.taken else 0) |
++            @as(u16, if (covered) Cell.covered else 0),
 +    };
 +    cells[x] = cell;
 +    if (wide and x + 1 < columns) {
@@ -460,6 +622,7 @@ index 000000000..6a224b185
 +        cells[x + 1].wide = @backingInt(terminal.page.Cell.Wide.spacer_tail);
 +    }
 +    self.touched[y] = true;
++    return taken;
 +}
 +
 +/// Record the cursor the renderer draws, at the first cell it covers.
@@ -583,23 +746,54 @@ index 000000000..6a224b185
 +    return self.host_codepoints.items[start..past];
 +}
 +
-+/// Stop recording and free every copy.
-+pub fn stop(self: *HostCells, alloc: Allocator) void {
++/// Draw text of these codepoints no more, but for the host, from the next
++/// frame on. `ranges` are in order and apart. None gives all of it back.
++pub fn take(self: *HostCells, alloc: Allocator, ranges: []const Range) Allocator.Error!void {
++    const taken = try alloc.dupe(Range, ranges);
++    self.mutex.lockUncancelable(global.io());
++    defer self.mutex.unlock(global.io());
++    alloc.free(self.taken);
++    self.taken = taken;
++    // Every row is recorded and drawn again.
++    self.stale = true;
++}
++
++/// Stop recording and free every copy. True when the host had taken text,
++/// which the next frame gives back.
++pub fn stop(self: *HostCells, alloc: Allocator) bool {
 +    self.mutex.lockUncancelable(global.io());
 +    defer self.mutex.unlock(global.io());
 +    self.enabled = false;
 +    self.free(alloc);
++    if (self.taken.len == 0) return false;
++    alloc.free(self.taken);
++    self.taken = &.{};
++    self.owed.store(true, .monotonic);
++    return true;
++}
++
++test contains {
++    const testing = std.testing;
++    const ranges: []const Range = &.{
++        .{ .first = 0x20, .last = 0x7E },
++        .{ .first = 0xA0, .last = 0xA0 },
++        .{ .first = 0x2500, .last = 0x259F },
++        .{ .first = 0xE0B0, .last = 0xE0BF },
++    };
++    for ([_]u32{ 0x20, 0x7E, 0xA0, 0x2500, 0x2550, 0x259F, 0xE0BF }) |cp| try testing.expect(contains(ranges, cp));
++    for ([_]u32{ 0, 0x1F, 0x7F, 0xA1, 0x24FF, 0x25A0, 0xE0C0, 0x10FFFF }) |cp| try testing.expect(!contains(ranges, cp));
 +}
 +
 +test "ghostty.h layout" {
 +    const testing = std.testing;
 +    try testing.expectEqual(@as(usize, 24), @sizeOf(Cell));
 +    try testing.expectEqual(@as(usize, 8), @sizeOf(Row));
++    try testing.expectEqual(@as(usize, 8), @sizeOf(Range));
 +    try testing.expectEqual(@as(usize, 96), @sizeOf(Result));
 +    try testing.expectEqual(@as(usize, 84), @offsetOf(Result, "frame") + @offsetOf(Frame, "cursor_x"));
 +}
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index 2e4dc8490..57443d578 100644
+index 2e4dc8490..572a13af6 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -14,6 +14,7 @@ const math = @import("../math.zig");
@@ -629,7 +823,7 @@ index 2e4dc8490..57443d578 100644
  
              self.font_shaper.deinit();
              self.font_shaper_cache.deinit(self.alloc);
-@@ -2985,7 +2991,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+@@ -2985,7 +2991,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                  self.uniforms.grid_size = .{ new_size.columns, new_size.rows };
              }
  
@@ -644,16 +838,20 @@ index 2e4dc8490..57443d578 100644
 +                self.size.padding,
 +                &state.colors,
 +                self.config.background_opacity,
++                self.images.kitty_placements.items[self.images.kitty_text_end..],
 +            );
 +            defer if (host_recording) self.host_cells.end(self.uniforms.cursor_color);
 +
++            const host_gives_back = self.host_cells.givesBack();
++
 +            const rebuild = state.dirty == .full or
 +                grid_size_diff or
++                host_gives_back or
 +                (host_recording and self.host_cells.stale);
              if (rebuild) {
                  // If we are doing a full rebuild, then we clear the entire cell buffer.
                  self.cells.reset();
-@@ -3089,6 +3110,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+@@ -3089,6 +3114,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                      // trying to finish it out.
                      log.warn("error building row y={} err={}", .{ y, err });
                      self.cells.clear(y);
@@ -661,21 +859,22 @@ index 2e4dc8490..57443d578 100644
                  };
              }
  
-@@ -3232,6 +3254,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+@@ -3232,7 +3258,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                  const range = preedit_range orelse break :preedit;
                  var x = range.x[0];
                  for (preedit_v.codepoints[range.cp_offset..]) |cp| {
-+                    self.host_cells.preedit(
+-                    self.addPreeditCell(
++                    if (!self.host_cells.preedit(
 +                        x,
 +                        range.y,
 +                        @intCast(cp.codepoint),
 +                        cp.wide,
 +                        state.colors.foreground,
-+                    );
-                     self.addPreeditCell(
++                    )) self.addPreeditCell(
                          cp,
                          .{ .x = x, .y = range.y },
-@@ -3275,6 +3304,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                         state.colors.foreground,
+@@ -3275,6 +3307,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
              const cells_len = @min(cells_slice.len, self.cells.size.columns);
              const cells_raw = cells_slice.items(.raw);
              const cells_style = cells_slice.items(.style);
@@ -683,13 +882,13 @@ index 2e4dc8490..57443d578 100644
  
              // On primary screen, we still apply vertical padding
              // extension under certain conditions we feel are safe.
-@@ -3565,6 +3595,27 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+@@ -3565,6 +3598,27 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                      };
                  }
  
 +                // libghostty-spm: the cell as it is drawn, before the parts
-+                // of it are.
-+                if (host_row) |h| h.set(
++                // of it are. The parts the host draws are left out.
++                const host_draws: HostCells.Taken = if (host_row) |h| h.set(
 +                    x,
 +                    cell.*,
 +                    if (cell.hasGrapheme()) cells_slice.items(.grapheme)[x] else &.{},
@@ -706,12 +905,48 @@ index 2e4dc8490..57443d578 100644
 +                    self.cells.bgCell(y, x).*,
 +                    selected == .selection,
 +                    selected == .search or selected == .search_selected,
-+                );
++                ) else .{};
 +
                  // If the invisible flag is set on this cell then we
                  // don't need to render any foreground elements, so
                  // we just skip all glyphs with this x coordinate.
-@@ -3897,6 +3948,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+@@ -3596,7 +3650,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 // We draw underlines first so that they layer underneath text.
+                 // This improves readability when a colored underline is used
+                 // which intersects parts of the text (descenders).
+-                if (underline != .none) self.addUnderline(
++                if (underline != .none and !host_draws.lines) self.addUnderline(
+                     @intCast(x),
+                     @intCast(y),
+                     underline,
+@@ -3609,7 +3663,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                     );
+                 };
+ 
+-                if (style.flags.overline) self.addOverline(@intCast(x), @intCast(y), fg, alpha) catch |err| {
++                if (style.flags.overline and !host_draws.lines) self.addOverline(@intCast(x), @intCast(y), fg, alpha) catch |err| {
+                     log.warn(
+                         "error adding overline to cell, will be invalid x={} y={}, err={}",
+                         .{ x, y, err },
+@@ -3672,7 +3726,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                         run.offset + shaped_cells[shaper_cells_i].x == x) : ({
+                         shaper_cells_i += 1;
+                     }) {
+-                        self.addGlyph(
++                        if (!host_draws.text) self.addGlyph(
+                             @intCast(x),
+                             @intCast(y),
+                             state.cols,
+@@ -3691,7 +3745,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 }
+ 
+                 // Finally, draw a strikethrough if necessary.
+-                if (style.flags.strikethrough) self.addStrikethrough(
++                if (style.flags.strikethrough and !host_draws.lines) self.addStrikethrough(
+                     @intCast(x),
+                     @intCast(y),
+                     fg,
+@@ -3897,6 +3951,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                  const alpha = 255 * self.config.cursor_opacity;
                  break :alpha @intFromFloat(@ceil(alpha));
              };

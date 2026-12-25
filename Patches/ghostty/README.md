@@ -278,6 +278,16 @@ to move back.
   redraw). Nothing is recorded until a host first calls it. Not in the cells:
   images, ligatures, and `minimum-contrast`, which the shader applies.
 
+  And `ghostty_surface_take_text`, for a host that draws text over the
+  picture: Ghostty leaves out the text of the codepoints it names, and the
+  lines under, over and through text, so what lies behind them, an image too,
+  shows round the host's own. The host names what it has glyphs for. A cell
+  with any other codepoint is drawn whole as before, and each cell read says
+  which it was (`GHOSTTY_CELL_TAKEN`), so none is ever blank or drawn twice
+  while a host still looks for a font. A cell under an image drawn over the
+  text is never taken and is marked too (`GHOSTTY_CELL_COVERED`). Off until a
+  host names something; the end of the reading gives everything back.
+
 Dropped once upstream carried them: `0014-free-text-signature.patch`
 (`ghostty_surface_free_text` taking the surface, upstream `4803d58b`). A
 patch that only "already applies" is a liability — the day its context
