@@ -294,6 +294,33 @@ patch that only "already applies" is a liability — the day its context
 moves, both the forward and the reverse check fail on a change we no
 longer need — so delete one as soon as the pin includes it.
 
+## Releases of the CrossWaterBridge fork
+
+The fork's releases are an upstream release with `0022` added and nothing else
+changed: `<upstream version>-cwb.<n>`, on a branch of its own. To make one for a
+newer Ghostty:
+
+1. Branch `render-cells-<version>` from upstream's tag, cherry-pick the commits
+   that add `0022` and these lines, and cut the patch again if the build log
+   says it needed the 3-way merge.
+2. Clone the branch, Ghostty at `Ghostty.ref` (detached, as upstream's own build
+   has it) and the Zig that Ghostty asks for into a folder whose path names
+   nobody, with `HOME` in there too: the archives keep the paths they were built
+   from. There, `./build.sh --source ../ghostty --skip-tests`.
+3. A zip packed on a recent macOS also carries the files' extended attributes,
+   under `__MACOSX`. Pack it again without them, in `BinaryTarget`: `ditto -c -k
+   --norsrc --noextattr --noqtn --keepParent GhosttyKit.xcframework <zip>`.
+4. Set `Package.swift` with `./Script/build-manifest.sh <zip> <the zip's url in
+   the release to come>`, commit it, tag that commit, and push the branch and
+   the tag.
+5. Make the release with that very zip. Another build of the same source, or
+   another packing of it, has another checksum.
+
+Before pushing, hold it beside the zip of upstream's `upstream.<sha12>` release:
+the same slices, architectures and minimum OS versions, the same header but for
+`0022`'s part, every exported symbol of upstream's and the new ones, and no path
+of the machine it was built on.
+
 ## Current goal
 
 This patch workflow exists so we can carry the host-managed IO work required
