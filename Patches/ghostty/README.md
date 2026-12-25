@@ -271,6 +271,15 @@ patch that only "already applies" is a liability — the day its context
 moves, both the forward and the reverse check fail on a change we no
 longer need — so delete one as soon as the pin includes it.
 
+## This branch of the CrossWaterBridge fork
+
+Upstream's main at 753b72c, for an app that uses its Swift and wants Ghostty's
+cells. Two things differ: `Package.swift` names the fork's binary
+`2.2.2026110701-cwb.1`, which is the Ghostty of upstream's
+`upstream.042b16b6146a` with the patch `0022-read-cells.patch`, and
+`UITerminalView+Cells.swift` hands an app that patch's two calls. The patch and
+how its binary is made are on the branch `render-cells-2.2.2026110701`.
+
 ## Current goal
 
 This patch workflow exists so we can carry the host-managed IO work required
